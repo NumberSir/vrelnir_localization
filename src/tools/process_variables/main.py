@@ -1,352 +1,133 @@
+"""Twee 变量与 ``<<set>>``/``<<run>>`` 宏分析工具。
+
+说明（重构背景）：
+- 旧版存在模块级全局缓存 ``set_CONTENTS``、未随源码更新清理的 ``setto/_set_contents.json``、
+  硬编码绝对路径与 ``common`` 分支目录，以及 ``len(all_set_contents) < 2`` 导致单条宏文件被跳过等缺陷，
+  造成在主流程中无法得到预期结果、必须人工单独运行。
+- 重构后，主文本提取流程（:class:`src.extractors.twee.TweeExtractor`）已改为在内存中逐文件直接分析
+  ``<<set>>``/``<<run>>``，不再依赖本脚本提前生成缓存文件。
+- 本工具保留为独立的变量统计与排查脚本：默认每次实时扫描当前配置的 ``common``/``dev`` 源码目录，
+  统一使用相对 POSIX 路径，彻底消除脏缓存与跨机器路径失效问题。
 """
-如:
-<<set VAR ...>>
-<<if VAR ...>>
-<<run VAR ...>>
-"""
-import asyncio
-import json
-import os
+
+from __future__ import annotations
+
 import re
-from enum import Enum
 from pathlib import Path
-from pprint import pprint
 
-from src import logger
-from src.consts import *
-from aiofiles import open as aopen
+import orjson
 
-SELF_ROOT = Path(__file__).parent
+from src.config import Settings
+from src.extractors.twee import RE_SET_RUN_MACRO, is_translatable_set_or_run_line
+from src.log import logger
 
-set_CONTENTS = None
-
-FREQ_FUNCTIONS = {
-    ".push(",
-    ".pushUnique(",
-    ".delete(",
-    ".deleteAt(",
-    ".splice("
-}
-
-
-class Regexes(Enum):
-    VARS_REGEX = re.compile("""([$_][$A-Z_a-z][$0-9A-Z_a-z]*)""")
-
-    SET_RUN_REGEXES: re.Pattern = re.compile("""<<(run|set)(?:\s+((?:(?:\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)|(?:\/\/.*\n)|(?:`(?:\\.|[^`\\\n])*?`)|(?:"(?:\\.|[^"\\\n])*?")|(?:'(?:\\.|[^'\\\n])*?')|(?:\[(?:[<>]?[Ii][Mm][Gg])?\[[^\r\n]*?\]\]+)|[^>]|(?:>(?!>)))*?))?>>""")
+SELF_ROOT = Path(__file__).resolve().parent
+RE_VARS = re.compile(r"([$_][$A-Z_a-z][$0-9A-Z_a-z]*)")
 
 
 class VariablesProcess:
-    """我再也不会不写注释了"""
-    def __init__(self):
-        self._all_file_paths = set()  # 所有 .twee 文件绝对路径
+    """Twee 变量与 ``<<set>>``/``<<run>>`` 宏独立扫描分析器。"""
 
-        self._categorize_variables = []  # 所有 .twee 文件中的变量分类：{path, variables}
-        self._all_variables = []  # 所有 .twee 文件中的变量
+    def __init__(self, settings: Settings | None = None, game_texts_dir: Path | None = None) -> None:
+        self.settings = settings or Settings.from_env()
+        self.game_texts_dir = Path(game_texts_dir) if game_texts_dir else self.settings.game_texts_dir
+        self._all_file_paths: list[Path] = []
 
-        self._categorize_all_set_contents = []
-        self._all_set_contents = []
-        self._categorize_all_needed_translated_set_contents = []
-        self._all_needed_translated_set_contents = []
-
-    def fetch_all_file_paths(self) -> set[Path]:
-        """ 获取所有 .twee 文件绝对路径"""
-        for root, dir_list, file_list in os.walk(DIR_GAME_TEXTS_COMMON):
-        # for root, dir_list, file_list in os.walk(DIR_GAME_TEXTS_DEV):
-            for file in file_list:
-                if file.endswith(SUFFIX_TWEE):
-                    self._all_file_paths.add(Path(root).absolute() / file)
+    def fetch_all_file_paths(self) -> list[Path]:
+        """收集当前配置分支 ``game/`` 目录下的全部 ``.twee`` 文件路径（按字典序稳定排序）。"""
+        if not self.game_texts_dir.exists():
+            raise FileNotFoundError(f"游戏文本目录不存在: {self.game_texts_dir}")
+        self._all_file_paths = sorted(self.game_texts_dir.rglob("*.twee"))
         return self._all_file_paths
 
-    async def fetch_all_variables(self) -> None:
-        """ 获取所有 .twee 文件中存在的变量，写入文件，创建 vars 目录 """
-        tasks = {
-            self._fetch_all_variables(file)
-            for file in self._all_file_paths
-        }
+    def fetch_all_variables(self, *, write_output: bool = True, out_dir: Path | None = None) -> tuple[list[dict], list[str]]:
+        """扫描全部 ``.twee`` 文件中出现的 SugarCube 变量（``$var`` / ``_var``）。"""
+        if not self._all_file_paths:
+            self.fetch_all_file_paths()
 
-        await asyncio.gather(*tasks)
-        os.makedirs(SELF_ROOT / "vars", exist_ok=True)
+        categorized: list[dict] = []
+        all_vars: set[str] = set()
 
-        with open(SELF_ROOT / "vars" / "_variables.json", "w", encoding="utf-8") as fp:
-            # self._categorize_variables = sorted(self._categorize_variables)
-            json.dump(self._categorize_variables, fp, ensure_ascii=False, indent=2)
+        for filepath in self._all_file_paths:
+            raw = filepath.read_text(encoding="utf-8")
+            found = sorted(set(RE_VARS.findall(raw)))
+            if not found:
+                continue
+            rel = filepath.relative_to(self.game_texts_dir).as_posix()
+            categorized.append({"path": rel, "variables": found})
+            all_vars.update(found)
 
-        with open(SELF_ROOT / "vars" / "_all_variables.json", "w", encoding="utf-8") as fp:
-            json.dump(sorted(list(set(self._all_variables))), fp, ensure_ascii=False, indent=2)
+        sorted_all = sorted(all_vars)
+        if write_output:
+            target = out_dir or (SELF_ROOT / "vars")
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "_variables.json").write_bytes(
+                orjson.dumps(categorized, option=orjson.OPT_INDENT_2)
+            )
+            (target / "_all_variables.json").write_bytes(
+                orjson.dumps(sorted_all, option=orjson.OPT_INDENT_2)
+            )
+        return categorized, sorted_all
 
-    async def _fetch_all_variables(self, file: Path):
-        """ 异步任务用 """
-        filename = file.name
-        async with aopen(file, "r", encoding="utf-8") as fp:
-            raw = await fp.read()
-        variables = re.findall(Regexes.VARS_REGEX.value, raw)
-        
-        if not variables:
-            return
+    def fetch_all_set_content(
+        self,
+        *,
+        force_refresh: bool = True,
+        only_translatable: bool = False,
+        write_output: bool = True,
+        out_dir: Path | None = None,
+    ) -> list[dict]:
+        """扫描所有 ``.twee`` 文件中的 ``<<set>>``/``<<run>>`` 宏。
 
-        self._categorize_variables.append({
-            "path": str(file).split("\\game\\")[1],
-            "variables": sorted(list(set(variables)))
-        })
-        self._all_variables.extend(list(set(variables)))
-    
-    async def build_variables_notations(self):
-        """ 哪些变量可以翻译，写入文件，暂时弃用 """
-        filepath = DIR_DATA_ROOT / "json" / "variables_notations.json"
-
-        old_data = {}
-        if filepath.exists():
-            with open(filepath, "r", encoding="utf-8") as fp:
-                old_data: dict = json.load(fp)
-
-        new_data = {
-            var: {
-                "var": var,
-                "desc": "",
-                "canBeTranslated": False
-            } for var in self._all_variables
-        }
-
-        if old_data:
-            for key, items in old_data.items():
-                if items["desc"]:
-                    new_data[key] = items
-
-        with open(DIR_DATA_ROOT / "json" / "variables_notations.json", "w", encoding="utf-8") as fp:
-            json.dump(new_data, fp, ensure_ascii=False, indent=2)
-
-    def fetch_all_set_content(self):
-        """ 获取所有 <<set>> 内容，写入 setto 目录里，有了就不要再创建了"""
-        global set_CONTENTS
-
-        if set_CONTENTS:
-            return set_CONTENTS
-
-        if (SELF_ROOT / "setto" / "_set_contents.json").exists():
-            with open(SELF_ROOT / "setto" / "_set_contents.json", "r", encoding="utf-8") as fp:
-                data = json.load(fp)
-            set_CONTENTS = data
-            return data
-
-        for file in self._all_file_paths:
-            self._fetch_all_set_content(file)
-
-        set_CONTENTS = self._categorize_all_set_contents
-        os.makedirs(SELF_ROOT / "setto", exist_ok=True)
-        with open(SELF_ROOT / "setto" / "_set_contents.json", "w", encoding="utf-8") as fp:
-            json.dump(self._categorize_all_set_contents, fp, ensure_ascii=False, indent=2)
-
-        # ALL_NEEDED_TRANSLATED_set_CONTENTS = self._categorize_all_needed_translated_set_contents
-        # with open(SELF_ROOT / "setto" / "_needed_translated_set_contents.json", "w", encoding="utf-8") as fp:
-        #     json.dump(self._categorize_all_needed_translated_set_contents, fp, ensure_ascii=False, indent=2)
-		#
-        # self._all_set_contents = sorted(list(set(self._all_set_contents)))
-        # with open(SELF_ROOT / "setto" / "_all_set_contents.json", "w", encoding="utf-8") as fp:
-        #     json.dump(self._all_set_contents, fp, ensure_ascii=False, indent=2)
-		#
-        # self._all_needed_translated_set_contents = sorted(list(set(self._all_needed_translated_set_contents)))
-        # with open(SELF_ROOT / "setto" / "_all_needed_translated_set_contents.json", "w", encoding="utf-8") as fp:
-        #     json.dump(self._all_needed_translated_set_contents, fp, ensure_ascii=False, indent=2)
-
-        return self._categorize_all_set_contents
-
-    def _fetch_all_set_content(self, file: Path):
-        """ 异步任务用 """
-        filename = file.name
-        with open(file, "r", encoding="utf-8") as fp:
-            raw = fp.read()
-        all_set_contents = re.findall(Regexes.SET_RUN_REGEXES.value, raw)
+        Args:
+            force_refresh: 默认 ``True``，始终按当前磁盘源码重新扫描，避免读取旧版本脏缓存。
+            only_translatable: 为 ``True`` 时仅保留可能包含可翻译文本的宏（过滤纯数值/布尔赋值）。
+            write_output: 是否将结果落盘到 ``setto/_set_contents.json``。
+            out_dir: 可选自定义输出目录。
         """
-        标准语法:
-        <<set EXPRESSION>>
-        
-        1. 有明显标识符分割的:
-          - set X to Y
-          - set X is Y
-          - set X = Y (+=, -=, *=, /=, %=)
-        2. 没有明显标识符分割的:
-          - set {X:Y, ...}
-          - set X
-          - set X[Y]
-          - set X["Y"] ('', ``)
-          - set X++ (--)
-          - set X.FUNC(Y)
-        """
+        target_dir = out_dir or (SELF_ROOT / "setto")
+        cache_file = target_dir / "_set_contents.json"
 
-        if len(all_set_contents) < 2:
-            return
+        if not force_refresh and cache_file.exists():
+            return orjson.loads(cache_file.read_bytes())
 
-        # FIXME: 开摆，不分类了，全部提取出来。
-        self._categorize_all_set_contents.append({
-	        "path": file.__str__(),
-	        "lines": list({
-		        f"<<{head} {args}>>"
-		        for (head, args) in all_set_contents
-	        })
-        })
+        if not self._all_file_paths:
+            self.fetch_all_file_paths()
 
-        # all_heads, all_set_contents = [_[0] for _ in all_set_contents], [_[1] for _ in all_set_contents]
-        # var_targets_dict = {}
-        # var_lines_dict = {}
-        # for idx, content in enumerate(all_set_contents):
-        #     head = all_heads[idx]
-        #     var, target, line = self._process_content(head, content)
-        #     if not any({var, target, line}):
-        #         continue
-		#
-        #     if var in var_targets_dict:
-        #         var_targets_dict[var].append(target)
-        #     else:
-        #         var_targets_dict[var] = [target]
-		#
-        #     if var in var_lines_dict:
-        #         var_lines_dict[var].append(line)
-        #     else:
-        #         var_lines_dict[var] = [line]
-		#
-        # self._categorize_all_set_contents.append({
-        #     "path": file.__str__(),
-        #     "vars": [
-        #         {"var": var, "targets": targets, "lines": lines}
-        #         for (var, targets), (var_, lines) in zip(
-        #             var_targets_dict.items(),
-        #             var_lines_dict.items()
-        #         )
-        #     ]
-        # })
-		#
-        # all_set_contents = [
-        #     f"set {content}"
-        #     for content in all_set_contents
-        # ]
-        # self._all_set_contents.extend(list(set(all_set_contents)))
-		#
-        # vars_ = []
-        # for (var, targets), (var_, lines) in zip(
-        #     var_targets_dict.items(),
-        #     var_lines_dict.items()
-        # ):
-        #     targets_ = [
-        #         target
-        #         for target in targets
-        #         if self.is_needed_translated(target)
-        #     ]
-        #     lines_ = [
-        #         lines[idx]
-        #         for idx, target in enumerate(targets)
-        #         if self.is_needed_translated(target)
-        #     ]
-        #     # if not targets_:
-        #     #     continue
-        #     vars_.append({"var": var, "targets": targets_, "lines": lines_})
-		#
-        # if vars_:
-        #     self._categorize_all_needed_translated_set_contents.append({
-        #         "path": file.__str__(),
-        #         "vars": vars_
-        #     })
-		#
-        #     vars_needed_translated = {var_item["var"] for var_item in vars_}
-        #     self._all_needed_translated_set_contents.extend(list(set([
-        #         content
-        #         for content in all_set_contents
-        #         if content.split(" ")[1] in vars_needed_translated
-        #     ])))
+        results: list[dict] = []
+        for filepath in self._all_file_paths:
+            raw = filepath.read_text(encoding="utf-8")
+            macros = sorted(
+                {
+                    f"<<{head} {args}>>"
+                    for head, args in RE_SET_RUN_MACRO.findall(raw)
+                }
+            )
+            if only_translatable:
+                macros = [
+                    m for m in macros if is_translatable_set_or_run_line(m, filter_pure_logic=True)
+                ]
+            if not macros:
+                continue
 
-    def _process_content(self, head: str,  content: str):
-        """
-        :param content: <<set content>>
-        """
-        content: str
+            rel = filepath.relative_to(self.game_texts_dir).as_posix()
+            results.append({"path": rel, "lines": macros})
 
-        var = content
-        target = content
+        if write_output:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(orjson.dumps(results, option=orjson.OPT_INDENT_2))
 
-        # 1. 一定不是字符串的
-        if content.endswith("++") or content.endswith("--"):
-            return None, None, None
-        elif "Time.set" in content:
-            return None, None, None
-
-        # 2. 有明显分隔符的
-        elif re.findall(r"\sto", content):
-            var, target = re.split(r"\sto", content, 1)
-        elif re.findall(r"[+\-*/%]*=", content):
-            var, target = re.split(r"[+\-*/%]*=", content, 1)
-        elif re.findall(r"\sis\s", content):
-            var, target = re.split(r"\sis\s", content, 1)
-
-        # 3. 纯函数/纯变量
-        # 数量比较多的
-        elif any(
-            f in content
-            for f in FREQ_FUNCTIONS
-        ):
-            for f_ in FREQ_FUNCTIONS:
-                if f_ not in content:
-                    continue
-                vars_ = re.findall(Regexes.VARS_REGEX.value, content)
-                if not vars_:
-                    return None, None, None
-                var = vars_[0]
-                target = content.split(f_)[-1]
-                break
-
-        # 括号包起来的就是 target
-        elif "(" in content:
-            vars_ = re.findall(Regexes.VARS_REGEX.value, content)
-            if not vars_:
-                return None, None, None
-            var = vars_[0]
-            target = "(".join(content.split("(")[1:]).rstrip(")")
-        # 没括号，纯变量
-        else:
-            vars_ = re.findall(Regexes.VARS_REGEX.value, content)
-            if not vars_:
-                return None, None, None
-            var = vars_[0]
-            target = content
-
-        var = var.strip()
-        target = target.strip()
-        line = f"<<{head} {content}>>"
-
-        if target.isnumeric():
-            target = float(target)
-        elif target in {"true", "false"}:
-            target = target == "true"
-        elif target == "null":
-            target = None
-
-        return var, target, line
-
-    @staticmethod
-    def is_needed_translated(target: str):
-        return (
-            False
-            if target is None
-            else not isinstance(target, (float, bool))
-        )
+        logger.info(f"VariablesProcess 扫描完成: {len(results)} 个文件包含 <<set>>/<<run>> 宏")
+        return results
 
 
-def main():
-    var = VariablesProcess()
-    var.fetch_all_file_paths()
-    var.fetch_all_set_content()
-    # await var.fetch_all_variables()
-    # await var.build_variables_notations()
+def main() -> None:
+    vp = VariablesProcess()
+    vp.fetch_all_file_paths()
+    vp.fetch_all_set_content(force_refresh=True, only_translatable=False)
 
-if __name__ == '__main__':
-    # line = "$_clothes[$_revealType].pushUnique($_wornClothing.name)"
-    # def test():
-    #     vp = VariablesProcess()
-    #     vp.fetch_all_file_paths()
-    #     return vp._process_content(line, {}, {})
-    #
-    # result = test()
-    # pprint(result)
+
+if __name__ == "__main__":
     main()
 
-__all__ = [
-    "VariablesProcess"
-]
+__all__ = ["VariablesProcess", "main"]

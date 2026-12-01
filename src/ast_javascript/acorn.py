@@ -1,11 +1,11 @@
 import dukpy
-from src import *
+from pathlib import Path
 from dataclasses import dataclass, asdict
 from typing import Literal, Union, TypedDict, Callable, Any
 from typing_extensions import Self
 from types import FunctionType
 
-DIR_JS_MODULE_ROOT = DIR_DATA_ROOT / "jsmodule"
+DIR_JS_MODULE_ROOT = Path(__file__).resolve().parent.parent.parent / "data" / "jsmodule"
 DIR_ARCON_ROOT = DIR_JS_MODULE_ROOT / "acorn"
 SOURCE_TYPE = Literal['script', 'module']
 ECMA_VERSION = Literal[
